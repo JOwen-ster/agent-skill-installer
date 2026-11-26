@@ -272,7 +272,7 @@ pub fn install_github_candidate(req: &InstallGithubRequest, agent: &str) -> Resu
     // Download all files into a temp directory
     let temp_dir = skills_dir.join(format!(".tmp-github-{}", final_name));
     if temp_dir.exists() {
-        std::fs::remove_dir_all(&temp_dir)
+        crate::fs_ops::remove_dir_all_with_retry(&temp_dir)
             .map_err(|e| format!("Cannot clean temp dir: {}", e))?;
     }
     std::fs::create_dir_all(&temp_dir)
@@ -308,8 +308,8 @@ pub fn install_github_candidate(req: &InstallGithubRequest, agent: &str) -> Resu
 
     // Atomic rename
     let dest_dir = skills_dir.join(&final_name);
-    std::fs::rename(&temp_dir, &dest_dir).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    crate::fs_ops::rename_with_retry(&temp_dir, &dest_dir).map_err(|e| {
+        let _ = crate::fs_ops::remove_dir_all_with_retry(&temp_dir);
         format!("Cannot move skill to destination: {}", e)
     })?;
 

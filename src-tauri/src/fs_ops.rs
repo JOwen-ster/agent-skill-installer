@@ -25,6 +25,44 @@ pub fn resolve_skills_dir(agent: &str) -> Result<PathBuf, String> {
     Ok(skills_dir)
 }
 
+/// Windows refuses to rename or delete a folder while another process (Defender,
+/// the search indexer, Explorer, an agent watching its skills dir) has a file in it
+/// open, failing with os error 5 / 32 / 145. Those locks are brief, so retry.
+fn is_transient_lock_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(145))
+}
+
+const RETRY_DELAYS_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
+
+fn with_retry(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut delays = RETRY_DELAYS_MS.iter();
+    loop {
+        match op() {
+            Err(e) if is_transient_lock_error(&e) => match delays.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
+            other => return other,
+        }
+    }
+}
+
+/// `std::fs::rename`, retried while another process briefly holds a file open.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    with_retry(|| std::fs::rename(from, to))
+}
+
+/// `std::fs::remove_dir_all`, retried while another process briefly holds a file open.
+/// A folder that is already gone counts as removed.
+pub fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
+    with_retry(|| match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
 /// Resolve the database directory path.
 pub fn resolve_db_path() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
@@ -180,7 +218,7 @@ pub fn install_all_from_local_path(source_path: &Path, agent: &str) -> Result<Ve
         // Copy to a temp directory first, then rename atomically
         let temp_dir = skills_dir.join(format!(".tmp-{}", final_name));
         if temp_dir.exists() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            let _ = remove_dir_all_with_retry(&temp_dir);
         }
         
         std::fs::create_dir_all(&temp_dir)
@@ -192,7 +230,7 @@ pub fn install_all_from_local_path(source_path: &Path, agent: &str) -> Result<Ve
             files_written = match std::fs::copy(&md_path, temp_dir.join("SKILL.md")) {
                 Ok(_) => 1,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let _ = remove_dir_all_with_retry(&temp_dir);
                     return Err(format!("Failed to copy SKILL.md: {}", e));
                 }
             };
@@ -200,7 +238,7 @@ pub fn install_all_from_local_path(source_path: &Path, agent: &str) -> Result<Ve
             files_written = match copy_dir_all(skill_root, &temp_dir) {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    let _ = remove_dir_all_with_retry(&temp_dir);
                     return Err(e);
                 }
             };
@@ -213,17 +251,17 @@ pub fn install_all_from_local_path(source_path: &Path, agent: &str) -> Result<Ve
                 let skill_md_dest = temp_dir.join("SKILL.md");
 
                 if dest_file_path != skill_md_dest {
-                    if let Err(e) = std::fs::rename(&dest_file_path, &skill_md_dest) {
-                        let _ = std::fs::remove_dir_all(&temp_dir);
+                    if let Err(e) = rename_with_retry(&dest_file_path, &skill_md_dest) {
+                        let _ = remove_dir_all_with_retry(&temp_dir);
                         return Err(format!("Failed to rename skill file to SKILL.md: {}", e));
                     }
                 }
             }
         }
 
-        std::fs::rename(&temp_dir, &dest_dir)
+        rename_with_retry(&temp_dir, &dest_dir)
             .map_err(|e| {
-                let _ = std::fs::remove_dir_all(&temp_dir);
+                let _ = remove_dir_all_with_retry(&temp_dir);
                 format!("Cannot move skill to destination: {}", e)
             })?;
 
@@ -272,7 +310,7 @@ pub fn delete_skill(agent: &str, skill_name: &str) -> Result<(), String> {
     let skills_dir = resolve_skills_dir(agent)?;
     let dest_dir = skills_dir.join(skill_name);
     if dest_dir.exists() {
-        std::fs::remove_dir_all(&dest_dir)
+        remove_dir_all_with_retry(&dest_dir)
             .map_err(|e| format!("Cannot delete skill folder {}: {}", skill_name, e))?;
     }
     Ok(())
@@ -355,17 +393,17 @@ pub fn copy_all_skills_between_dirs(src: &Path, dst: &Path) -> Result<Vec<CopySk
 
         let temp_dir = dst.join(format!(".tmp-{}", name));
         if temp_dir.exists() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+            let _ = remove_dir_all_with_retry(&temp_dir);
         }
         let outcome = copy_dir_all(&path, &temp_dir).and_then(|count| {
-            std::fs::rename(&temp_dir, &dest_dir)
+            rename_with_retry(&temp_dir, &dest_dir)
                 .map(|_| count)
                 .map_err(|e| format!("Cannot move skill to destination: {}", e))
         });
         match outcome {
             Ok(count) => result.files_written = count,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&temp_dir);
+                let _ = remove_dir_all_with_retry(&temp_dir);
                 result.status = CopyStatus::Error;
                 result.message = Some(e);
             }
@@ -418,6 +456,37 @@ mod tests {
         // Re-running is a no-op.
         let again = copy_all_skills_between_dirs(&src, &dst).unwrap();
         assert!(again.iter().all(|r| r.status == CopyStatus::Skipped));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_and_delete_wait_out_a_briefly_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root("lock");
+        let (from, to) = (root.join(".tmp-pdf"), root.join("pdf"));
+        write(&from.join("SKILL.md"), "x");
+
+        // Open with no sharing, like a scanner would, and release it shortly after.
+        let lock = |path: PathBuf| {
+            let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                drop(file);
+            })
+        };
+
+        let held = lock(from.join("SKILL.md"));
+        assert_eq!(std::fs::rename(&from, &to).unwrap_err().raw_os_error(), Some(5));
+        rename_with_retry(&from, &to).unwrap();
+        held.join().unwrap();
+        assert!(to.join("SKILL.md").is_file());
+
+        let held = lock(to.join("SKILL.md"));
+        remove_dir_all_with_retry(&to).unwrap();
+        held.join().unwrap();
+        assert!(!to.exists());
 
         std::fs::remove_dir_all(&root).unwrap();
     }
