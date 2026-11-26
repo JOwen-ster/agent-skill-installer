@@ -2,6 +2,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  CopySkillResult,
   DropInstallResult,
   HistoryData,
   InstallGithubRequest,
@@ -58,4 +59,8 @@ export async function getSkillsDir(agent: string): Promise<string> {
 
 export async function deleteSkill(agent: string, skillName: string): Promise<void> {
   return invoke<void>('delete_skill', { agent, skillName });
+}
+
+export async function copyAllSkills(from: string, to: string): Promise<CopySkillResult[]> {
+  return invoke<CopySkillResult[]>('copy_all_skills', { from, to });
 }

@@ -5,7 +5,7 @@ mod skills_sh;
 mod validate;
 
 use db::{InstallRecord, SearchRecord};
-use fs_ops::{InstalledSkill, list_installed_skills, resolve_db_path};
+use fs_ops::{CopySkillResult, CopyStatus, InstalledSkill, list_installed_skills, resolve_db_path};
 use github::{
     InstallGithubRequest, InstallGithubResult, SearchResult, install_github_candidate,
     search_github_repo,
@@ -267,6 +267,55 @@ fn open_skills_dir(app: tauri::AppHandle, agent: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to open folder: {}", e))
 }
 
+/// Copy every installed skill from one agent (codex/claude) to the other.
+/// Skills already present in the destination are skipped. GitHub source metadata
+/// is carried over so copied skills keep their repo grouping.
+#[tauri::command]
+async fn copy_all_skills(from: String, to: String) -> Result<Vec<CopySkillResult>, String> {
+    let _install_guard = INSTALL_LOCK.lock().await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let results = fs_ops::copy_all_skills(&from, &to)?;
+
+        if let Ok(conn) = open_db() {
+            let github_refs = db::get_github_source_refs(&conn, &from).unwrap_or_default();
+            for res in &results {
+                match res.status {
+                    CopyStatus::Copied => {
+                        let (source_type, source_ref) = match github_refs.get(&res.skill_name) {
+                            Some(url) => ("github", url.as_str()),
+                            None => ("copy", res.source_path.as_str()),
+                        };
+                        let _ = db::record_install_ok(
+                            &conn,
+                            &to,
+                            &res.skill_name,
+                            source_type,
+                            Some(source_ref),
+                            &res.installed_path,
+                            res.files_written,
+                        );
+                    }
+                    CopyStatus::Error => {
+                        let _ = db::record_install_error(
+                            &conn,
+                            &to,
+                            &res.skill_name,
+                            "copy",
+                            Some(&res.source_path),
+                            res.message.as_deref().unwrap_or("Copy failed"),
+                        );
+                    }
+                    CopyStatus::Skipped => {}
+                }
+            }
+        }
+
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("Copy worker failed: {}", e))?
+}
+
 /// Delete a skill from the filesystem.
 #[tauri::command]
 fn delete_skill(agent: String, skill_name: String) -> Result<(), String> {
@@ -304,6 +353,7 @@ pub fn run() {
             get_skills_dir,
             open_skills_dir,
             delete_skill,
+            copy_all_skills,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

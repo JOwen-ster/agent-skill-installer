@@ -25,6 +25,7 @@
     * Automatic folder creation using the `SKILL.md`'s `title`
 * 1 click button to access the skill installation location
 * List for currently installed skills
+  * 1 click `Copy all to Claude` / `Copy all to Codex` to mirror every installed skill to the other agent (existing skills with the same name are skipped)
   * Search bar included!
 * List for skill search history
 * List for skill installation history

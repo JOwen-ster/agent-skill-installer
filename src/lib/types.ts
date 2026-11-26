@@ -93,3 +93,14 @@ export interface GithubRowState {
   error: string | null;
   result: SearchResult | null;
 }
+
+export type AgentName = 'codex' | 'claude';
+
+export interface CopySkillResult {
+  skill_name: string;
+  source_path: string;
+  installed_path: string;
+  files_written: number;
+  status: 'copied' | 'skipped' | 'error';
+  message: string | null;
+}

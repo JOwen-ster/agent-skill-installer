@@ -277,3 +277,155 @@ pub fn delete_skill(agent: &str, skill_name: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CopyStatus {
+    Copied,
+    Skipped,
+    Error,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CopySkillResult {
+    pub skill_name: String,
+    pub source_path: String,
+    pub installed_path: String,
+    pub files_written: i64,
+    pub status: CopyStatus,
+    pub message: Option<String>,
+}
+
+/// Copy every installed skill from one agent's skills directory to another's.
+pub fn copy_all_skills(from_agent: &str, to_agent: &str) -> Result<Vec<CopySkillResult>, String> {
+    if from_agent == to_agent {
+        return Err("Source and destination agents must differ.".to_string());
+    }
+    let src = resolve_skills_dir(from_agent)?;
+    let dst = resolve_skills_dir(to_agent)?;
+    copy_all_skills_between_dirs(&src, &dst)
+}
+
+/// Copy each skill folder (a direct subdirectory containing SKILL.md) from `src` into `dst`.
+/// Hidden folders (e.g. Codex's `.system`) are ignored. Skills whose folder name already
+/// exists in `dst` are skipped rather than renamed, so repeated copies stay idempotent.
+pub fn copy_all_skills_between_dirs(src: &Path, dst: &Path) -> Result<Vec<CopySkillResult>, String> {
+    let same_dir = match (src.canonicalize(), dst.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src == dst,
+    };
+    if same_dir {
+        return Err("Both agents use the same skills directory; nothing to copy.".to_string());
+    }
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("Cannot create skills directory: {}", e))?;
+
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("Cannot read skills directory: {}", e))?;
+
+    let mut skill_dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("SKILL.md").is_file())
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            (!name.starts_with('.')).then_some((name, path))
+        })
+        .collect();
+    skill_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut results = Vec::new();
+    for (name, path) in skill_dirs {
+        let dest_dir = dst.join(&name);
+        let mut result = CopySkillResult {
+            skill_name: name.clone(),
+            source_path: path.to_string_lossy().to_string(),
+            installed_path: dest_dir.to_string_lossy().to_string(),
+            files_written: 0,
+            status: CopyStatus::Copied,
+            message: None,
+        };
+
+        if dest_dir.exists() {
+            result.status = CopyStatus::Skipped;
+            result.message = Some("A skill with this name is already installed.".to_string());
+            results.push(result);
+            continue;
+        }
+
+        let temp_dir = dst.join(format!(".tmp-{}", name));
+        if temp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+        let outcome = copy_dir_all(&path, &temp_dir).and_then(|count| {
+            std::fs::rename(&temp_dir, &dest_dir)
+                .map(|_| count)
+                .map_err(|e| format!("Cannot move skill to destination: {}", e))
+        });
+        match outcome {
+            Ok(count) => result.files_written = count,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                result.status = CopyStatus::Error;
+                result.message = Some(e);
+            }
+        }
+        results.push(result);
+    }
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("asi-test-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn copies_new_skills_and_skips_existing_ones() {
+        let root = temp_root("copy");
+        let (src, dst) = (root.join("codex"), root.join("claude"));
+        write(&src.join("pdf/SKILL.md"), "---\nname: pdf\n---\n");
+        write(&src.join("pdf/scripts/run.py"), "print(1)");
+        write(&src.join("docx/SKILL.md"), "source");
+        write(&src.join(".system/skill-installer/SKILL.md"), "hidden");
+        write(&src.join("not-a-skill/README.md"), "nope");
+        write(&dst.join("docx/SKILL.md"), "existing");
+
+        let results = copy_all_skills_between_dirs(&src, &dst).unwrap();
+        let summary: Vec<_> = results.iter().map(|r| (r.skill_name.as_str(), r.status.clone())).collect();
+        assert_eq!(summary, vec![("docx", CopyStatus::Skipped), ("pdf", CopyStatus::Copied)]);
+        assert_eq!(results[1].files_written, 2);
+        assert!(dst.join("pdf/scripts/run.py").is_file());
+        assert_eq!(std::fs::read_to_string(dst.join("docx/SKILL.md")).unwrap(), "existing");
+        assert!(!dst.join(".system").exists());
+        assert!(!dst.join("not-a-skill").exists());
+
+        // Re-running is a no-op.
+        let again = copy_all_skills_between_dirs(&src, &dst).unwrap();
+        assert!(again.iter().all(|r| r.status == CopyStatus::Skipped));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_copy_into_the_same_directory() {
+        let root = temp_root("same");
+        assert!(copy_all_skills_between_dirs(&root, &root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

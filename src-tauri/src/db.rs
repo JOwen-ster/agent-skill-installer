@@ -170,8 +170,9 @@ pub fn get_installs(conn: &Connection) -> SqlResult<Vec<InstallRecord>> {
     rows.collect()
 }
 
-/// Fetch a mapping from skill_name to the source repo for successfully installed skills.
-pub fn get_install_sources(conn: &Connection, agent: &str) -> SqlResult<std::collections::HashMap<String, String>> {
+/// Fetch a mapping from skill_name to the most recent full GitHub source URL
+/// ("https://github.com/owner/repo/tree/branch/...") for successfully installed skills.
+pub fn get_github_source_refs(conn: &Connection, agent: &str) -> SqlResult<std::collections::HashMap<String, String>> {
     let mut stmt = conn.prepare(
         "SELECT skill_name, source_ref FROM installs WHERE status = 'ok' AND source_type = 'github' AND agent = ?1 ORDER BY id ASC",
     )?;
@@ -181,15 +182,23 @@ pub fn get_install_sources(conn: &Connection, agent: &str) -> SqlResult<std::col
         let ref_opt: Option<String> = row.get(1)?;
         Ok((name, ref_opt))
     })?;
-    
+
     for row in rows {
         if let Ok((name, Some(source_ref))) = row {
-            // source_ref is "https://github.com/owner/repo/tree/branch/..."
-            if let Some(stripped) = source_ref.strip_prefix("https://github.com/") {
-                let parts: Vec<&str> = stripped.split('/').collect();
-                if parts.len() >= 2 {
-                    map.insert(name, format!("{}/{}", parts[0], parts[1]));
-                }
+            map.insert(name, source_ref);
+        }
+    }
+    Ok(map)
+}
+
+/// Fetch a mapping from skill_name to the source repo ("owner/repo") for successfully installed skills.
+pub fn get_install_sources(conn: &Connection, agent: &str) -> SqlResult<std::collections::HashMap<String, String>> {
+    let mut map = std::collections::HashMap::new();
+    for (name, source_ref) in get_github_source_refs(conn, agent)? {
+        if let Some(stripped) = source_ref.strip_prefix("https://github.com/") {
+            let parts: Vec<&str> = stripped.split('/').collect();
+            if parts.len() >= 2 {
+                map.insert(name, format!("{}/{}", parts[0], parts[1]));
             }
         }
     }

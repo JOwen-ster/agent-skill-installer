@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { session } from "$lib/stores.svelte";
-  import { deleteSkill } from "$lib/api";
+  import { copyAllSkills, deleteSkill } from "$lib/api";
+  import type { AgentName } from "$lib/types";
   import ConfirmModal from "./ConfirmModal.svelte";
   import CollapsibleSection from './CollapsibleSection.svelte';
 
@@ -123,6 +124,44 @@
 
   let selectedSkills = $state(new Set<string>());
 
+  // ── Copy all skills to the other agent ──────────────────────────────────────
+  const agentLabel = (a: AgentName) => (a === "claude" ? "Claude" : "Codex");
+  let otherAgent = $derived<AgentName>(session.activeAgent === "claude" ? "codex" : "claude");
+  let copyModal: ConfirmModal;
+  let copying = $state(false);
+  let copySummary = $state<{ text: string; failed: string[]; isError: boolean } | null>(null);
+
+  // Clear a stale summary when the user switches agents.
+  $effect(() => {
+    session.activeAgent;
+    copySummary = null;
+  });
+
+  async function confirmCopyAll() {
+    const from = session.activeAgent;
+    const to: AgentName = from === "claude" ? "codex" : "claude";
+    copying = true;
+    copySummary = null;
+    try {
+      const results = await copyAllSkills(from, to);
+      const copied = results.filter(r => r.status === "copied").length;
+      const skipped = results.filter(r => r.status === "skipped").length;
+      const failed = results.filter(r => r.status === "error");
+      const parts = [`Copied ${copied} skill${copied === 1 ? "" : "s"} to ${agentLabel(to)}`];
+      if (skipped) parts.push(`${skipped} already installed`);
+      if (failed.length) parts.push(`${failed.length} failed`);
+      copySummary = {
+        text: results.length === 0 ? "No skills to copy." : parts.join(", ") + ".",
+        failed: failed.map(f => `${f.skill_name}: ${f.message ?? "unknown error"}`),
+        isError: failed.length > 0,
+      };
+    } catch (e) {
+      copySummary = { text: `Copy failed: ${e}`, failed: [], isError: true };
+    } finally {
+      copying = false;
+    }
+  }
+
   function toggleSkill(name: string, checked: boolean) {
     if (checked) {
       selectedSkills.add(name);
@@ -191,6 +230,14 @@
           Delete ({selectedSkills.size})
         </button>
       {/if}
+      <button
+        class="copy-btn"
+        onclick={() => copyModal.show()}
+        disabled={copying || skills.length === 0}
+        title={`Copy all ${agentLabel(session.activeAgent)} skills into ~/.${otherAgent}/skills`}
+      >
+        {copying ? "Copying…" : `⇄ Copy all to ${agentLabel(otherAgent)}`}
+      </button>
       <input 
         type="text" 
         class="search-input" 
@@ -206,6 +253,18 @@
       </button>
     </div>
   {/snippet}
+
+  {#if copySummary}
+    <div class="copy-summary" class:error={copySummary.isError}>
+      <span>{copySummary.text}</span>
+      {#if copySummary.failed.length > 0}
+        <ul>
+          {#each copySummary.failed as line}<li>{line}</li>{/each}
+        </ul>
+      {/if}
+      <button class="dismiss-btn" title="Dismiss" onclick={() => (copySummary = null)}>×</button>
+    </div>
+  {/if}
 
   {#if skills.length === 0}
     <p class="empty-note">No skills installed yet.</p>
@@ -261,6 +320,16 @@
     onconfirm={confirmDelete}
     oncancel={() => { skillToDelete = null; isBulkDelete = false; deleteAgent = null; }}
   />
+
+  <ConfirmModal
+    bind:this={copyModal}
+    title={`Copy all skills to ${agentLabel(otherAgent)}`}
+    message={`Copy all ${skills.length} ${agentLabel(session.activeAgent)} skill(s) into ~/.${otherAgent}/skills? Skills that already exist there with the same name are left untouched.`}
+    confirmText="Copy"
+    danger={false}
+    onconfirm={confirmCopyAll}
+    oncancel={() => {}}
+  />
 </CollapsibleSection>
 
 <style>
@@ -288,6 +357,63 @@
   .bulk-delete-btn:hover {
     background: rgba(239, 68, 68, 0.2);
     border-color: rgba(239, 68, 68, 0.6);
+  }
+
+  .copy-btn {
+    padding: 0.35rem 0.6rem;
+    font-size: 0.85rem;
+    font-weight: 500;
+    border: 1px solid var(--border-color, #ccc);
+    border-radius: 4px;
+    background: var(--btn-bg, #ebebeb);
+    color: var(--text-primary, #222);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s;
+  }
+
+  .copy-btn:hover:not(:disabled) {
+    background: var(--btn-hover-bg, #d8d8d8);
+  }
+
+  .copy-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .copy-summary {
+    position: relative;
+    margin: 0 0 0.6rem;
+    padding: 0.45rem 2rem 0.45rem 0.7rem;
+    font-size: 0.84rem;
+    border-radius: 5px;
+    background: var(--success-bg, rgba(34, 197, 94, 0.08));
+    color: var(--text-primary, #222);
+    border: 1px solid var(--success, #22c55e);
+  }
+
+  .copy-summary.error {
+    background: var(--error-bg, rgba(239, 68, 68, 0.08));
+    border-color: var(--error, #ef4444);
+  }
+
+  .copy-summary ul {
+    margin: 0.3rem 0 0;
+    padding-left: 1.1rem;
+    font-size: 0.8rem;
+    color: var(--text-secondary, #777);
+  }
+
+  .dismiss-btn {
+    position: absolute;
+    top: 0.25rem;
+    right: 0.4rem;
+    background: transparent;
+    border: none;
+    font-size: 1.05rem;
+    line-height: 1;
+    color: var(--text-secondary, #777);
+    cursor: pointer;
   }
 
   .search-input {

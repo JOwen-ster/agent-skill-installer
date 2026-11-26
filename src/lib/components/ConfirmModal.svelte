@@ -7,6 +7,7 @@
     message: string;
     confirmText?: string;
     cancelText?: string;
+    danger?: boolean;
     onconfirm: () => void;
     oncancel: () => void;
   }
@@ -16,6 +17,7 @@
     message, 
     confirmText = "Confirm", 
     cancelText = "Cancel",
+    danger = true,
     onconfirm, 
     oncancel 
   }: Props = $props();
@@ -56,7 +58,7 @@
     
     <div class="modal-actions">
       <button class="btn btn-cancel" onclick={handleCancel}>{cancelText}</button>
-      <button class="btn btn-confirm" onclick={handleConfirm}>{confirmText}</button>
+      <button class="btn btn-confirm" class:neutral={!danger} onclick={handleConfirm}>{confirmText}</button>
     </div>
   </div>
 </dialog>
@@ -128,6 +130,14 @@
 
   .btn-confirm:hover {
     background: #dc2626;
+  }
+
+  .btn-confirm.neutral {
+    background: var(--accent, #4a9eff);
+  }
+
+  .btn-confirm.neutral:hover {
+    filter: brightness(0.92);
   }
 </style>
 
